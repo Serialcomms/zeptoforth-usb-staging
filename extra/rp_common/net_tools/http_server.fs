@@ -203,7 +203,7 @@ begin-module net-http
         addr 1+ 2 [: hex parse-unsigned ;] try
         saved-base base !
         ?raise
-        not if addr bytes + 0 0 false false exit then
+        not if drop addr bytes + 0 0 false false exit then
         addr 3 + bytes 3 - rot true true
       else
         addr 1+ bytes 1- addr c@ dup [char] + = if drop bl then false true
