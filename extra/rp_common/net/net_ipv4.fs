@@ -2184,7 +2184,7 @@ begin-module net-ipv4
     \ Set a TIME_WAIT record
     :noname ( seq endpoint self -- )
       [: { seq endpoint self }
-        true self time-wait-active?
+        true self time-wait-active? !
         endpoint endpoint-ipv4-remote@
         self time-wait-remote-port h!
         self time-wait-remote-ipv4-addr !
@@ -2477,7 +2477,7 @@ begin-module net-ipv4
       method send-syn ( endpoint self -- )
       
       \ Send an IPv4 TCP SYN+ACK packet
-      method send-ipv4-syn-ack ( src-addr addr bytes endpoint self -- )
+      method send-ipv4-syn-ack ( src-addr dest-addr addr bytes endpoint self -- )
 
       \ Send an IPv4 TCP RST packet in response to a SYN packet
       method send-ipv4-rst-for-syn-packet ( src-addr addr bytes self -- )
@@ -2993,10 +2993,10 @@ begin-module net-ipv4
     \ Process an IPv4 TCP SYN packet
     :noname { src-addr dest-addr addr bytes self -- }
       src-addr addr bytes self find-listen-ipv4-endpoint if
-        { endpoint } src-addr addr bytes endpoint self
+        { endpoint } src-addr dest-addr addr bytes endpoint self
         [: send-ipv4-syn-ack ;] endpoint with-endpoint
       else
-        src-addr addr bytes self send-ipv4-rst-for-syn-packet
+        drop src-addr addr bytes self send-ipv4-rst-for-syn-packet
       then
     ; define process-ipv4-syn-packet
 
@@ -3209,7 +3209,7 @@ begin-module net-ipv4
           TCP_LAST_ACK of
             process-ipv4-ack-last-ack
           endof
-          drop 2drop 2drop
+          >r 2drop 2drop r>
         endcase
         endpoint endpoint-waiting-bytes@ 0>
         endpoint endpoint-tcp-state@ state <> or if
