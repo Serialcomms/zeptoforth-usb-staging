@@ -1159,8 +1159,10 @@ begin-module net-ipv4
             addr over 1+ len move
             self cached-dns-names index cells + !
             index exit
+          else
+            drop
           then
-          self next-dns-index +to index
+          self next-dns-index to index
         again
       ; define save-dns-name
 
@@ -1171,7 +1173,7 @@ begin-module net-ipv4
           true swap
         else
           dup ['] x-allocate-failed = if
-            2drop 0 false 0
+            2drop drop 0 false 0
           then
         then
         ?raise
@@ -2258,7 +2260,7 @@ begin-module net-ipv4
         then
         addr ipv4-version-ihl c@ $F 5 max and 4 * { header-size }
         addr ipv4-total-len h@ rev16
-        dup bytes <> if false exit then
+        dup bytes <> if drop false exit then
         header-size - { len }
         addr ipv4-flags-fragment-offset h@ rev16
         dup $1FFF and { offset }
@@ -2779,7 +2781,7 @@ begin-module net-ipv4
       64 self intf-ttl !
       false self mdns-enabled? !
       self mdns-hostname-addr 256 0 fill
-      lock-size self mdns-hostname-lock init-lock
+      self mdns-hostname-lock init-lock
       1 0 self mac-addr-resolve-sema init-sema
       1 0 self dns-resolve-sema init-sema
       0 self current-dhcp-xid !
@@ -2921,7 +2923,7 @@ begin-module net-ipv4
       dup { self }
       fragment-collect apply-fragment if
         self fragment-collect get-completed-packet self process-ipv4-packet
-        fragment-collect clear-fragment
+        self fragment-collect clear-fragment
       then
     ; define process-fragment
 
@@ -2931,7 +2933,7 @@ begin-module net-ipv4
         PROTOCOL_UDP of process-ipv4-udp-packet endof
         PROTOCOL_TCP of process-ipv4-tcp-packet endof
         PROTOCOL_ICMP of process-ipv4-icmp-packet endof
-        >r 2drop 2drop drop r>
+        >r 2drop 2drop 2drop r>
       endcase
     ; define process-ipv4-packet
 
@@ -3619,7 +3621,7 @@ begin-module net-ipv4
             else
               drop false false
             then
-          ;] with-allot not if exit then { name-found? }
+          ;] with-allot not if drop exit then { name-found? }
           addr bytes skip-dns-name to bytes to addr
           bytes dns-qbody-size < if exit then
           name-found? if
@@ -3871,7 +3873,7 @@ begin-module net-ipv4
           then
         else
           task::timeout @ { old-timeout }
-          tick dhcp-arp-interval + systick::systick-counter - task::timeout !
+          tick dhcp-arp-interval + systick::systick-counter -
           self swap [: task::timeout ! mac-addr-resolve-sema take ;] try
           dup ['] task::x-timed-out = if 2drop drop 0 then
           ?raise
@@ -3887,7 +3889,7 @@ begin-module net-ipv4
       systick::systick-counter dns-resolve-interval - { tick }
       max-dns-resolve-attempts { attempts }
       c-addr bytes self dns-cache lookup-ipv4-addr-by-dns if
-        0= if true exit then
+        0= if true exit else drop then
       else
         2drop
       then
@@ -4987,7 +4989,7 @@ begin-module net-ipv4
               dhcp-log? if
                 [: cr ." Did not find DNS server" ;] debug-hook execute
               then
-              drop
+              2drop
             then
           else
             dhcp-log? if
