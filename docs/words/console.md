@@ -182,7 +182,7 @@ Call *xt* with `emit` and `emit?` redirected for USB console output. The previou
 
 Call *xt* with `emit` and `emit?` redirected for USB console output for error output. The previous redirection of `emit` and `emit?` for error output is restored after *xt* returns or an exception is raised.
 
-##### `usb-special-enabled`
+##### `usb-special-enabled?`
 ( -- addr )
 
 Get the variable address of the USB console special character (control-C and control-T) handling enabled flag. This flag is -1 (enabled) by default;
