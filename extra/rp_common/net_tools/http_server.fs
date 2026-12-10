@@ -102,7 +102,18 @@ begin-module net-http
     256 constant uri-buffer-size
 
     \ Output buffer size
-    512 constant out-buffer-size
+    \ The output buffer is flushed to the endpoint whenever it fills, and
+    \ send-tcp-endpoint does not return until that data has been taken, so
+    \ this sets how many round trips a response costs.  At 512 bytes a
+    \ 23 KiB page took 46 of them, and a host that delays its
+    \ acknowledgements makes each one cost far more than the link's own
+    \ round trip time.
+    \
+    \ This is a member, so the cost is per server task: at 4096 and seven
+    \ tasks it is 28 KiB.  Raising it further buys less each time, the
+    \ round trips falling as the reciprocal, and the gain stops once the
+    \ host's window rather than the waiting is what limits the sender.
+    4096 constant out-buffer-size
 
     \ Close delay in ticks
     50000 constant close-delay
@@ -117,10 +128,12 @@ begin-module net-http
     1024 constant http-task-dict-size
 
     \ HTTP task stack size
-    512 constant http-task-stack-size
+    \ 472 bytes were seen in use serving a documentation tree, which
+    \ left little of the original 512.
+    1024 constant http-task-stack-size
 
     \ HTTP task rstack size
-    1024 constant http-task-rstack-size
+    2048 constant http-task-rstack-size
 
   end-module> import
     
