@@ -54,13 +54,40 @@ begin-module net-config
   1500 constant fragment-buf-size
 
   \ The maximum IP endpoint in size
-  3000 constant max-endpoint-in-size
+  \ The receive buffer an endpoint holds, which is also the window it
+  \ advertises, so it sets how much a peer may have in flight and with it
+  \ the throughput of a receive on a link of any latency.
+  \
+  \ At 3000 a device receiving an iperf2 test over USB CDC-NCM reached
+  \ 217 KB/s, which is one window per 13.8 ms: round trip bound, not
+  \ processing bound.  The host used a 16 KB window for the same test.
+  \
+  \ This costs max-endpoints times itself in RAM: with eight endpoints,
+  \ 24 KB at 3000, 48 KB here, 96 KB at 12000.  It is also bounded by
+  \ max-in-packets, 16: at 1460 bytes a segment 12000 needs 8 of them and
+  \ 3000 needs 2.
+  \
+  \ 12000 advertised correctly and moved data, then hung the board after a
+  \ run.  6000 is half the extra RAM and still double the window, which
+  \ separates the two questions: whether the window is what limits a
+  \ receive, and whether 12000 asks for more than there is.  If this is
+  \ stable and roughly doubles the rate, the first is answered yes and the
+  \ hang belongs to the size rather than to the idea.
+  6000 constant max-endpoint-in-size
 
   \ The maximum fragment unit count
   fragment-buf-size 8 align 8 / constant max-fragment-units
 
   \ Maximum endpoint count
-  4 constant max-endpoints
+  \
+  \ The HTTP server runs one task per endpoint but one, so this also sets
+  \ how many connections it can hold at once.  A browser opens up to six
+  \ to one host as soon as it has a page's HTML, and a SYN that finds no
+  \ endpoint listening is answered with RST, which a browser does not
+  \ retry for a stylesheet or a script.  Eight gives seven servers.  Each
+  \ endpoint costs max-endpoint-in-size of RAM, each server its stacks and
+  \ buffers.
+  8 constant max-endpoints
 
   \ Maximum number of addresses to map
   16 constant max-addresses
