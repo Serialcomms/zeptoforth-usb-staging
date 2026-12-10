@@ -1793,7 +1793,7 @@ begin-module net-ipv4
             self reset-endpoint-refresh
             true
           else
-            self endpoint-ipv4-remote@ src-port = src-ipv4-addr = and
+            self endpoint-ipv4-remote@ src-port = swap src-ipv4-addr = and
           then
         else
           false
