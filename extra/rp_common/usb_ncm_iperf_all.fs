@@ -53,7 +53,6 @@ compile-to-flash
 
 compile-to-flash
 
-#include extra/rp_common/net_tools/usb_ncm_ipv4_base.fs
 #include extra/rp_common/net_tools/iperf_v02.fs
 
 compile-to-ram
