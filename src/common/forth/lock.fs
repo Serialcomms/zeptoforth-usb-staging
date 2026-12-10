@@ -244,12 +244,33 @@ begin-module lock
   \ Attempted to unlock a lock not owned by the current task
   : x-not-currently-owned ( -- ) ." lock not owned by current task" cr ;
 
+  \ DIAG lock-release: the last failed release-lock ownership check,
+  \ displayed by extra/rp_common/diagnostics/lock_diag.fs.
+  \ Stored rather than printed because the check fails inside the lock's
+  \ slock, where console output could block.
+  variable released-unowned-lock
+  variable released-unowned-holder
+  variable released-unowned-releaser
+
+  \ Zero the record at boot, so that anything in it is a real failure
+  : init-lock-diag ( -- )
+    0 released-unowned-lock ! 0 released-unowned-holder !
+    0 released-unowned-releaser !
+  ;
+  initializer init-lock-diag
+
   commit-flash
-  
+
   \ Unlock a lock
   : release-lock ( lock -- )
     [: { lock }
-      lock lock-holder-task @ current-task = averts x-not-currently-owned
+      lock lock-holder-task @ current-task <> if
+        \ DIAG lock-release
+        lock released-unowned-lock !
+        lock lock-holder-task @ released-unowned-holder !
+        current-task released-unowned-releaser !
+        ['] x-not-currently-owned ?raise
+      then
       lock lock-nest-level @ 0= if
         lock lock-first-wait @ ?dup if { wait }
           wait lock-wait-task @ { task }

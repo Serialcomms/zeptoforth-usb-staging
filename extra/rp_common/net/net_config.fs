@@ -27,6 +27,14 @@ begin-module net-config
   \ Are we debugging?
   false constant debug?
 
+  \ Compile the frame-process task's data stack probes: its depth at the
+  \ top of each pass of its loop, and what frame handling and refresh
+  \ leave behind.  The loop never recovers depth, so a word on that path
+  \ that leaves a cell fills the stack a cell at a time; the probes show
+  \ it at once and keep the frame that did it.  Displayed by
+  \ extra/rp_common/diagnostics/frame_process_diag.fs.
+  false constant frame-process-probe?
+
   \ Dump outgoing TCP packets
   false constant tcp-log?
   

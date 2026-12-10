@@ -121,6 +121,19 @@ begin-module net-http
     \ Timed out connection close delay
     1000 constant timed-out-close-delay
 
+    \ DIAG http-abandoned: the count of requests abandoned because
+    \ handling them raised an exception, and the latest such exception,
+    \ displayed by extra/rp_common/diagnostics/http_diag.fs
+    variable http-abandoned-count
+    variable http-abandoned-exception
+
+    \ Zero the record at boot, so that it reads as empty before the
+    \ servers are started
+    : init-http-abandoned ( -- )
+      0 http-abandoned-count ! 0 http-abandoned-exception !
+    ;
+    initializer init-http-abandoned
+
     \ Our server count
     net-config::max-endpoints 1- 1 max constant http-server-count
 
@@ -669,7 +682,10 @@ begin-module net-http
                 \ loop would catch it.
                 self [: dup recv-data handle-input ;] try
                 ?dup if
-                  2drop
+                  nip
+                  \ DIAG http-abandoned
+                  http-abandoned-exception !
+                  1 http-abandoned-count +!
                   \ Received data not yet retired leaves the endpoint
                   \ marked pending, and a pending endpoint is never
                   \ queued as ready again
@@ -931,6 +947,8 @@ begin-module net-http
 
     \ Initialize our HTTP servers
     : init-http-servers { port intf -- }
+      0 http-abandoned-count !
+      0 http-abandoned-exception !
       http-server-count 0 ?do
         port intf
         <http-server> http-servers <http-server> class-size i * + init-object
