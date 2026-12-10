@@ -280,21 +280,27 @@ begin-module lock
           lock lock-slock release-slock-block
           lock lock-slock claim-slock
           current-task check-timeout if
+            \ Timed out.  Where the wait is still queued the lock was never
+            \ granted: leave the holder's registration alone, undo only this
+            \ task's wait-time priority boost, and raise.  Installing the
+            \ waiter as the holder here, as this once did, made the real
+            \ holder's release-lock fail x-not-currently-owned.
             wait lock remove-lock-wait if
-              current-task lock next-lock-hold
+              current-task ['] current-lock-held for-task@ ?dup if
+                current-task swap get-priority current-task task-priority!
+              else
+                current-task task-saved-priority@ current-task task-priority!
+              then
               wait lock-wait-orig-here @ ram-here!
               ['] x-timed-out ?raise
-            else
-              lock lock-first-wait @ ?dup if { wait }
-                wait lock-wait-task @ { task }
-                wait lock remove-lock-wait if
-                  task lock next-lock-hold
-                  task ready
-                then
-              else
-                lock clear-lock-hold
-              then              
             then
+            \ Otherwise release-lock granted this task the lock before the
+            \ timeout was noticed, and the hold is already fully registered,
+            \ so the claim has succeeded; a blocking word inside the critical
+            \ section will still observe the expired timeout.  Forfeiting the
+            \ grant and returning normally, as this once did, ran the
+            \ caller's critical section unlocked and failed its release-lock
+            \ x-not-currently-owned.
           then
           wait lock-wait-orig-here @ ram-here!
         else
