@@ -115,6 +115,52 @@ begin-module frame-process
     
   end-class
 
+  frame-process-probe? [if]
+
+    \ DIAG frame-depth: the frame-process task's data stack depth, in
+    \ cells, at the top of its loop, and the greatest seen.  A task on
+    \ the other core cannot have its depth read by dump-tasks, so the
+    \ task reports it.
+    variable frame-process-depth
+    variable frame-process-max-depth
+
+    \ DIAG frame-leak: cells left on the data stack by frame handling and
+    \ by refresh, each summed over all calls, with the count of frames
+    \ that left any and the first 64 bytes of the latest such frame.  A
+    \ negative count is cells consumed.  These belong to the module, not
+    \ to a <frame-process> object, so they serve one interface.
+    variable frame-leak-cells
+    variable frame-leak-count
+    variable refresh-leak-cells
+    variable leak-probe-depth
+    64 constant leak-frame-size
+    leak-frame-size buffer: leak-frame
+
+    \ Zero the probes
+    : init-frame-probes ( -- )
+      0 frame-process-depth ! 0 frame-process-max-depth !
+      0 frame-leak-cells ! 0 frame-leak-count ! 0 refresh-leak-cells !
+      0 leak-probe-depth !
+      leak-frame leak-frame-size 0 fill
+    ;
+    initializer init-frame-probes
+
+    \ Note the depth before a call under test
+    : probe-before ( -- ) depth leak-probe-depth ! ;
+
+    \ The cells the call under test left
+    : probe-after ( -- cells ) depth leak-probe-depth @ - ;
+
+    \ Record a frame that left cells behind
+    : record-frame-leak { frame-addr frame-bytes cells -- }
+      cells frame-leak-cells +!
+      1 frame-leak-count +!
+      leak-frame leak-frame-size 0 fill
+      frame-addr leak-frame frame-bytes leak-frame-size min move
+    ;
+
+  [then]
+
   \ Implement the frame processor class
   <frame-process> begin-implement
 
@@ -166,6 +212,11 @@ begin-module frame-process
     :noname { self -- }
       self 1 [: { self }
         begin
+          [ frame-process-probe? ] [if]
+            \ DIAG frame-depth
+            depth dup frame-process-depth !
+            frame-process-max-depth @ max frame-process-max-depth !
+          [then]
           self [: { self }
             refresh-interval task::timeout !
             self in-frame-interface @ get-rx-frame { frame-addr frame-bytes }
@@ -179,8 +230,20 @@ begin-module frame-process
                   debug-hook execute
                 [then]
                 
-                frame-addr frame-bytes self process-frame
-                self process-refresh
+                [ frame-process-probe? ] [if]
+                  \ DIAG frame-leak
+                  probe-before
+                  frame-addr frame-bytes self process-frame
+                  probe-after ?dup if
+                    frame-addr frame-bytes rot record-frame-leak
+                  then
+                  probe-before
+                  self process-refresh
+                  probe-after refresh-leak-cells +!
+                [else]
+                  frame-addr frame-bytes self process-frame
+                  self process-refresh
+                [then]
               then
             ;] try
             self in-frame-interface @ retire-rx-frame
@@ -189,7 +252,14 @@ begin-module frame-process
           dup ['] task::x-timed-out = if
             2drop
             no-timeout task::timeout !
-            self process-refresh
+            [ frame-process-probe? ] [if]
+              \ DIAG frame-leak
+              probe-before
+              self process-refresh
+              probe-after refresh-leak-cells +!
+            [else]
+              self process-refresh
+            [then]
             0
           then
           ?raise
