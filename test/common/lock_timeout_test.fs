@@ -19,11 +19,12 @@
 \ SOFTWARE.
 
 \ FILE     test/common/lock_timeout_test.fs
-\ VERSION  V01  2026-12-11
+\ VERSION  V02  2026-12-13
 \
 \ Demonstrates what claim-lock does when a claim times out, with the
 \ kernel's claim-lock and with a copy of the claim-lock in upstream
-\ zeptoforth at 3feca158, side by side on one board.  Needs only the
+\ zeptoforth at 3feca158, before the fix in 86f3dca5, side by side on
+\ one board.  Needs only the
 \ task, slock and lock modules, so any full build will run it.  Load to
 \ RAM and run:
 \
@@ -31,7 +32,7 @@
 \
 \ What is tested.  A task that claims a held lock under a timeout, and
 \ times out, must leave the lock as it found it: held by its holder.
-\ Upstream's claim-lock instead runs
+\ The claim-lock at 3feca158 instead runs
 \
 \   current-task lock next-lock-hold
 \
@@ -48,7 +49,7 @@
 \   holder field afterwards:  the holder task          PASS
 \   holder's release-lock:    succeeded                PASS
 \
-\ and with upstream's:
+\ and with the one at 3feca158:
 \
 \   waiter's claim:           raised x-timed-out
 \   holder field afterwards:  the WAITER task          FAIL
@@ -66,7 +67,11 @@
 \ searches the task's held-locks chain for a lock that is not on it; with
 \ an empty chain it starts from address 0 and follows whatever it reads
 \ there.  run-case-bare is the same test without the second lock, kept
-\ apart because on an unfixed kernel it may fault.
+\ apart because it may fault.  That applies to the claim-lock of 86f3dca5
+\ as well: its timeout path no longer calls next-lock-hold, but still
+\ calls restore-priority for the lock that was never held.  To try it:
+\
+\   ' lock::claim-lock lock-timeout-test::run-case-bare
 \
 \ Not demonstrated: the other arm of the timeout path, where release-lock
 \ grants the lock in the same instant the scheduler marks the waiter
@@ -240,8 +245,8 @@ begin-module lock-timeout-test
   \ A claim that times out, by a task holding another lock
   : run-case ( claim-xt -- ) claim-xt ! true do-case ;
 
-  \ The same by a task holding no other lock; may fault on an unfixed
-  \ kernel, see the head of this file
+  \ The same by a task holding no other lock; may fault, see the head of
+  \ this file
   : run-case-bare ( claim-xt -- ) claim-xt ! false do-case ;
 
   \ ---- run-stress ----
@@ -333,7 +338,7 @@ begin-module lock-timeout-test
   \ ---- everything ----
 
   : run-all ( -- )
-    cr ." lock_timeout_test V01 2026-12-11"
+    cr ." lock_timeout_test V02 2026-12-13"
     cr ." 1. A claim that times out, kernel claim-lock:"
     ['] claim-lock run-case
     cr ." 2. The same, upstream claim-lock (3feca158):"
