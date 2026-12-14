@@ -27,6 +27,11 @@
 \ presents is set with usb-msc-blocks!; zero means no medium is present.
 \ SCSI work runs on its own task rather than in the USB interrupt handler,
 \ because reading and writing blocks can block.
+\ The exception is the data phase of a READ, where the interrupt handler
+\ sends the packets of the block the task has fetched.
+\
+\ A host's eject withdraws the medium; msc-eject does the same from this
+\ side, and msc-insert puts it back and tells the host it changed.
 \
 \ Requires usb_core.fs.
 
@@ -77,6 +82,32 @@ begin-module usb-class-msc
 
   \ The block device presented to the host, or 0 for no medium
   0 value blks
+
+  \ The medium an eject withdrew, kept so that it can be put back, or 0
+  0 value ejected-blks
+
+  \ Whether init-msc has run, so that the class task exists
+  false value msc-started?
+
+  \ Whether the medium was withdrawn by the host's own eject, which a
+  \ load from the host or a fresh enumeration undoes; an eject from this
+  \ side stays until msc-insert
+  variable host-ejected?
+
+  \ An eject asked for from another task, carried out by the class task
+  \ once no command is in hand
+  variable eject-request?
+
+  \ Set by the interrupt handler when it has sent the last packet of a
+  \ READ's block, for the class task to fetch the next block
+  variable block-sent?
+
+  \ Priority of the class task.  Above the default of 0, so that a
+  \ completion is acted on ahead of the console and network tasks: every
+  \ command and every block of a READ waits on this task being scheduled.
+  \ It blocks between completions, so the others run then; a write-back
+  \ to flash does hold them off for as long as it takes.
+  1 constant msc-task-priority
 
   variable LUNS
   variable CBW-phase
@@ -135,10 +166,10 @@ begin-module usb-class-msc
   \ wrapper leaves neither end knowing how much data was meant to follow.
   variable CBW-stalled?
 
-  \ Set when the medium is changed, so that the next command reports a unit
-  \ attention.  That is how a host is told the medium may have changed and
-  \ that what it knows about the device is stale; without it, it finds out
-  \ only on its next poll of its own accord.
+  \ Set when a medium is inserted or its write protection changes, so
+  \ that the next command other than INQUIRY and REQUEST SENSE fails once
+  \ with a unit attention (SPC-2 5.6.5).  That is how a host is told that
+  \ what it knows about the medium is stale, and reads it again.
   variable medium-changed?
 
   \ Mass Storage endpoint to Host
@@ -146,11 +177,15 @@ begin-module usb-class-msc
   \ Mass Storage endpoint to Pico
   usb-endpoint-profile buffer: EP4-to-Pico
 
-  \ Set the block device presented by the mass storage class
-  \ Set the block device presented to the host.  Changing it raises a unit
-  \ attention, pending until the host asks for the sense data.
+  \ Set the block device presented to the host, or 0 for none.  A new
+  \ medium raises a unit attention, reported to the host's next command;
+  \ taking the medium away does not, as that is reported as no medium.
+  \ Not to be used to take the medium away while the host may be
+  \ transferring: msc-eject is for that.
   : usb-msc-blocks! ( blocks-object -- )
-    dup blks <> if true medium-changed? ! then
+    0 to ejected-blks
+    false host-ejected? !
+    dup 0<> over blks <> and if true medium-changed? ! then
     to blks
   ;
 
@@ -267,6 +302,18 @@ begin-module usb-class-msc
   0 c, 0 c, 0 c,
   \ 18 bytes total
 
+  create SCSI-request-sense-data-removal-prevented
+  $70 c,        \ error
+  $00 c,
+  $05 c,        \ illegal request
+  0 c, 0 c, 0 c, 0 c,
+  $0a c,        \ 10 additional bytes
+  0 c, 0 c, 0 c, 0 c,
+  $53 c, $02 c,       \ medium removal prevented
+  0 c,
+  0 c, 0 c, 0 c,
+  \ 18 bytes total
+
   create SCSI-request-sense-data-lba-range
   $70 c,        \ error
   $00 c,
@@ -365,7 +412,8 @@ begin-module usb-class-msc
     8 SCSI-format-capacity-data 3 + c!                  \ list_length
     blks if blks block-count else $FFFF_FFFF then
     reverse-byte-order SCSI-format-capacity-data 4 + ! \ block_num    should be aligned
-    2 SCSI-format-capacity-data 8 + c!                  \ 2 - formated media
+    blks if 2 else 3 then
+    SCSI-format-capacity-data 8 + c!        \ 2 formatted media, 3 no media
     blks if blks block-size else 512 then
     dup $ff and 8 lshift swap $ff00 and 8 rshift or SCSI-format-capacity-data 10 + uh!
   ;
@@ -394,7 +442,7 @@ begin-module usb-class-msc
     response-cmd @ 0 >= if
       csw-status @ 0= if
         0 { r-val }
-        blks 0= medium-changed? @ or if 1 to r-val then
+        blks 0= if 1 to r-val then
         response-cmd @ case
           SCSI_CMD_TEST_UNIT_READY of r-val endof
           SCSI_CMD_READ_CAPACITY_10 of r-val endof
@@ -501,6 +549,73 @@ begin-module usb-class-msc
     then
   ;
 
+  \ Write back, then take the medium away from the host, keeping it for
+  \ restore-medium.  From then on commands that need it answer no medium.
+  \ For the class task with no data phase in progress: a host's eject
+  \ command, or an eject request picked up between commands.  A failed
+  \ write-back is counted and the medium goes regardless.
+  : withdraw-medium ( -- )
+    blks ?dup if
+      dup ['] flush-blocks try if drop 1 msc-faults +! then
+      to ejected-blks
+      0 to blks
+    then
+  ;
+
+  \ Put back the medium an eject withdrew.  Safe from any task and from
+  \ the interrupt handler: with no medium there is no transfer to
+  \ disturb, and the flag is set before the medium appears.
+  : restore-medium { attention? -- }
+    ejected-blks ?dup if
+      attention? if true medium-changed? ! then
+      false host-ejected? !
+      to blks
+      0 to ejected-blks
+    then
+  ;
+
+  \ START STOP UNIT.  LoEj without Start is the host's eject: write back
+  \ and withdraw the medium, refused while the host has removal
+  \ prevented.  LoEj with Start loads again what the host itself ejected.
+  \ Anything else writes back: a host's eject may send no SYNCHRONIZE
+  \ CACHE at all, and the status goes back only once the cache is in
+  \ flash.
+  : SCSI-start-stop { flags -- }
+    flags 3 and case
+      2 of
+        prevent-removal @ if
+          SCSI-request-sense-data-removal-prevented
+          SCSI-check-condition-response
+        else
+          blks if withdraw-medium true host-ejected? ! then
+          SCSI-response
+        then
+      endof
+      3 of
+        host-ejected? @ if false restore-medium then
+        SCSI-response
+      endof
+      blks if blks flush-blocks then
+      SCSI-response
+    endcase
+  ;
+
+  \ A pending unit attention is reported to any command but INQUIRY and
+  \ REQUEST SENSE, once: the command fails, and the REQUEST SENSE that
+  \ follows is told the medium may have changed
+  : report-unit-attention? { opcode -- reported? }
+    medium-changed? @
+    opcode SCSI_CMD_INQUIRY <> and
+    opcode SCSI_CMD_REQUEST_SENSE <> and if
+      false medium-changed? !
+      opcode response-cmd !
+      SCSI-request-sense-data-medium-changed SCSI-check-condition-response
+      true
+    else
+      false
+    then
+  ;
+
   \ Does the span a command names fit the medium?  Guards the end of the
   \ medium and the wraparound of the 32-bit sum; a span the host should
   \ never ask for, but a corrupt filesystem on its side can, and without
@@ -512,6 +627,7 @@ begin-module usb-class-msc
   ;
 
   : SCSI-command { adr len -- }
+    adr c@ report-unit-attention? if exit then
     adr c@ case
       SCSI_CMD_INQUIRY of                  \ INQUIRY
         SCSI_CMD_INQUIRY response-cmd !
@@ -568,12 +684,7 @@ begin-module usb-class-msc
       SCSI_CMD_START_STOP_UNIT of                  \ handle STOP START UNIT
         SCSI_CMD_START_STOP_UNIT response-cmd !
         1 msc-stops +!
-        \ A host's eject arrives here, and the one measured sent no
-        \ SYNCHRONIZE CACHE first, so the flush rides this command: the
-        \ status goes back only once the cache is in flash, which is what
-        \ an eject is for
-        blks if blks flush-blocks then
-        SCSI-response
+        CBW-COPY CBW-dCBWCB 4 + c@ SCSI-start-stop
       endof
 
       SCSI_CMD_PREVENT_ALLOW_REMOVAL of                  \ prevent/allow media removal
@@ -684,24 +795,20 @@ begin-module usb-class-msc
   \ Endpoint buffer completion, on the EP4 task
   \ ------------------------------------------------------------------
 
+  \ A READ's data phase reaches here once per block, the interrupt
+  \ handler having sent the block's packets and accounted for them
+  \ (ep4-continue-block); every other completion on the IN endpoint is
+  \ accounted for here.
   : ep4-handler-to-host ( -- )
-    EP4-to-Host usb-update-transfer-bytes
-    EP4-to-Host usb-toggle-data-pid
-    false EP4-to-Host endpoint-busy? !
-    CBW-phase @ case
-      0 of
-        SCSI-response
-      endof
-      1 of
-        EP4-to-Host usb-update-endpoint-byte-counts
-        EP4-to-Host usb-get-next-packet-size-to-host 0> if
-          EP4-to-Host  usb-get-continue-source-address EP4-to-Host dpram-address @ EP4-to-Host usb-get-next-packet-size-to-host move
-          EP4-to-Host EP4-to-Host usb-get-next-packet-size-to-host usb-send-data-packet
-        else
-          EP4-to-Host callback-handler @ execute
-        then
-      endof
-    endcase
+    block-sent? @ if
+      false block-sent? !
+      EP4-to-Host callback-handler @ execute
+    else
+      EP4-to-Host usb-update-transfer-bytes
+      EP4-to-Host usb-toggle-data-pid
+      false EP4-to-Host endpoint-busy? !
+      CBW-phase @ 0= if SCSI-response then
+    then
   ;
 
   : ep4-handler-to-pico ( -- )
@@ -774,6 +881,20 @@ begin-module usb-class-msc
     then
   ;
 
+  \ Carry out an eject asked for by msc-eject, once no command is in
+  \ hand.  Runs on the class task at every pass of its loop, which a
+  \ completion, the request's own notify or the loop's timeout brings
+  \ round.
+  : service-eject-request ( -- )
+    eject-request? @ if
+      response-cmd @ -1 = CBW-phase @ 0= and if
+        withdraw-medium
+        false host-ejected? !
+        false eject-request? !
+      then
+    then
+  ;
+
   : EP4-handler
     unmounted { mounted-state }
     systick-counter { begin-tick }
@@ -823,6 +944,7 @@ begin-module usb-class-msc
           then
         then
       EP4-to-Host-event @ 0= EP4-to-Pico-event @ 0= and until
+      service-eject-request
     again
   ;
 
@@ -833,11 +955,41 @@ begin-module usb-class-msc
     0 ['] EP4-handler 1024 256 512 spawn EP4-task !
     c" EP4-handler" EP4-task @ task-name!
     EP4-mailbox 1 EP4-task @ config-notify
+    msc-task-priority EP4-task @ task-priority!
     EP4-task @ run
   ;
 
-  \ Interrupt-side handler: hand the to-host completion to the EP4 task
+  \ Interrupt side of a READ's data phase.  Account for the packet just
+  \ sent and, while the block in lba-buf has more, send its next packet
+  \ from here, without a task switch per packet.  The class task set the
+  \ endpoint's transfer state up in read-next-lba and touches none of it
+  \ until this has reported the block sent, so the two never overlap.
+  : ep4-continue-block ( -- more? )
+    EP4-to-Host usb-update-transfer-bytes
+    EP4-to-Host usb-toggle-data-pid
+    EP4-to-Host usb-update-endpoint-byte-counts
+    EP4-to-Host usb-get-next-packet-size-to-host { bytes }
+    bytes 0> if
+      EP4-to-Host usb-get-continue-source-address
+      EP4-to-Host dpram-address @ bytes move
+      EP4-to-Host bytes usb-send-data-packet
+      true
+    else
+      false EP4-to-Host endpoint-busy? !
+      false
+    then
+  ;
+
+  \ Interrupt-side handler for a to-host completion.  Within a READ's
+  \ data phase (CBW-phase 1, entered and left by the class task only
+  \ while the endpoint is idle) the rest of the block is sent from here,
+  \ and the class task is woken once per block to read the next; any
+  \ other completion is handed to the class task as it is.
   : ep4-notify-to-host ( -- )
+    CBW-phase @ 1 = if
+      ep4-continue-block if exit then
+      true block-sent? !
+    then
     1 EP4-to-Host-event !
     0 EP4-task @ notify
   ;
@@ -907,6 +1059,7 @@ begin-module usb-class-msc
     false CBW-stalled? !
     0 LBA-CURRENT !
     0 LBA-COUNT !
+    false block-sent? !
     false EP4-to-Host endpoint-busy? !
     false EP4-to-Pico endpoint-busy? !
   ;
@@ -933,15 +1086,54 @@ begin-module usb-class-msc
   ;
 
   \ Called once at USB initialisation
-  \ Write protect the medium, or release it.  Raises a unit attention so
-  \ the host revalidates and sees the change; expect its mount to go
+  \ Write protect the medium, or release it.  With a medium present this
+  \ raises a unit attention, so the host revalidates and sees the change
+  \ (an inserted medium raises its own); expect its mount to go
   \ stale until remounted, as with a real card's tab.  When to protect
   \ is the application's affair: anything reading the medium from this
   \ side, a file server included, is only coherent while the host cannot
   \ write under it.
   : msc-write-protect! ( protected? -- )
     msc-write-protected? !
-    true medium-changed? !
+    blks if true medium-changed? ! then
+  ;
+
+  \ How long msc-eject waits for the class task, in ticks
+  50000 constant msc-eject-timeout
+
+  \ Whether the host is being shown a medium
+  : msc-medium-present? ( -- present? ) blks 0<> ;
+
+  \ Eject from this side: write back, then show the host no medium until
+  \ msc-insert.  The class task does it between commands, so a transfer
+  \ in progress finishes first; this waits for that, up to
+  \ msc-eject-timeout, and returns whether the medium is gone.  With a
+  \ filesystem mounted on the host, unmount it there first.
+  : msc-eject ( -- ejected? )
+    msc-started? if
+      true eject-request? !
+      0 EP4-task @ notify
+      systick-counter { start }
+      begin
+        eject-request? @
+        systick-counter start - msc-eject-timeout < and
+      while
+        pause
+      repeat
+    else
+      withdraw-medium
+      false host-ejected? !
+    then
+    blks 0=
+  ;
+
+  \ Insert again the medium an eject withdrew, whichever side ejected
+  \ it, and tell the host the medium changed: its next command fails
+  \ with a unit attention, and it reads the capacity and the write
+  \ protection again.
+  : msc-insert ( -- )
+    false eject-request? !
+    true restore-medium
   ;
 
   : init-msc ( -- )
@@ -954,12 +1146,20 @@ begin-module usb-class-msc
     0 msc-syncs !
     0 msc-stops !
     false msc-write-protected? !
+    false host-ejected? !
+    false eject-request? !
     reset-msc-transport
     EP4-task-init
+    true to msc-started?
   ;
 
   \ Called when the host sets the device configuration
+  \ A fresh enumeration finds the disk again after the host's own
+  \ eject, as a memory stick does when plugged back in, and needs no
+  \ unit attention: the host reads everything anyway.
   : configure-msc ( -- )
+    host-ejected? @ if false restore-medium then
+    false medium-changed? !
     init-msc-endpoints
     EP4-to-Pico msc-data-packet-size usb-receive-data-packet
   ;
