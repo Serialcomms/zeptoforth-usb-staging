@@ -27,8 +27,8 @@
 \ presents is set with usb-msc-blocks!; zero means no medium is present.
 \ SCSI work runs on its own task rather than in the USB interrupt handler,
 \ because reading and writing blocks can block.
-\ The exception is the data phase of a READ, where the interrupt handler
-\ sends the packets of the block the task has fetched.
+\ The interrupt handler does see each transfer to the host through, a
+\ packet at a time, once the task has started it.
 \
 \ A host's eject withdraws the medium; msc-eject does the same from this
 \ side, and msc-insert puts it back and tells the host it changed.
@@ -97,10 +97,6 @@ begin-module usb-class-msc
   \ An eject asked for from another task, carried out by the class task
   \ once no command is in hand
   variable eject-request?
-
-  \ Set by the interrupt handler when it has sent the last packet of a
-  \ READ's block, for the class task to fetch the next block
-  variable block-sent?
 
   \ Priority of the class task.  Above the default of 0, so that a
   \ completion is acted on ahead of the console and network tasks: every
@@ -395,10 +391,14 @@ begin-module usb-class-msc
   \ Initialisation
   \ ------------------------------------------------------------------
 
-  \ Initialise the mass storage endpoints
+  \ Initialise the mass storage endpoints.  The endpoint to the host has
+  \ both of its hardware buffers in use: with one, the host is held off
+  \ after every packet until the next has been loaded, which measured
+  \ about 0.65 ms a packet and 85 kB/s on a READ.  The endpoint to the
+  \ Pico keeps one.
   : init-msc-endpoints ( -- )
     msc-data-packet-size true  USB_EP_TYPE_BULK
-      msc-data-ep EP4-to-Host init-usb-endpoint-x
+      msc-data-ep EP4-to-Host init-usb-double-buffered-endpoint-x
     msc-data-packet-size false USB_EP_TYPE_BULK
       msc-data-ep EP4-to-Pico init-usb-endpoint-x
   ;
@@ -423,6 +423,15 @@ begin-module usb-class-msc
   : CBW-announced ( -- bytes ) CBW-COPY CBW-dCBWDataTransferLength @ ;
   : CBW-data-in? ( -- in? ) CBW-COPY CBW-bmCBWFlags c@ $80 and 0<> ;
 
+  \ Send to the host: a whole response, status wrapper or block as one
+  \ transfer of exactly its length, or nothing, which is one zero length
+  \ packet.  The data is copied a packet at a time as the transfer goes,
+  \ so it has to stay put until the completion.  Runs on the class task
+  \ with the endpoint idle.
+  : msc-send ( addr bytes -- )
+    swap EP4-to-Host -rot usb-start-double-buffered-send-exact
+  ;
+
   \ Send the staged status wrapper.  Runs with the IN endpoint idle: at
   \ command time for a command with no data phase, or from the phase 0
   \ completion of whatever data preceded it.
@@ -430,9 +439,8 @@ begin-module usb-class-msc
     CBW-COPY CBW-dCBWTag CSW CSW-dCSWTag 4 move
     csw-residue @ CSW CSW-dCSWDataResidue !
     csw-status @ CSW CSW-bCSWStatus c!
-    CSW EP4-to-Host dpram-address @ msc-csw-size move
     -1 response-cmd !
-    EP4-to-Host msc-csw-size usb-send-data-packet
+    CSW msc-csw-size msc-send
   ;
 
   \ Finish the command in hand.  The medium checks run only when nothing
@@ -491,7 +499,7 @@ begin-module usb-class-msc
         send-csw
       else
         CBW-data-in? if
-          EP4-to-Host 0 usb-send-data-packet
+          0 0 msc-send
         else
           CBW-announced discard-remaining !
           3 CBW-phase !
@@ -509,8 +517,7 @@ begin-module usb-class-msc
     bytes CBW-announced min { actual }
     CBW-announced actual - csw-residue !
     actual 0> if
-      addr EP4-to-Host dpram-address @ actual move
-      EP4-to-Host actual usb-send-data-packet
+      addr actual msc-send
     else
       SCSI-response
     then
@@ -521,11 +528,7 @@ begin-module usb-class-msc
       lba-buf   blks block-size    LBA-CURRENT @   blks block@   \ read block to lba-buf
       1 LBA-CURRENT +!
       -1 LBA-COUNT +!
-      0 EP4-to-Host processed-bytes !
-      blks block-size EP4-to-Host total-bytes !
-      lba-buf EP4-to-Host source-address !
-      lba-buf     EP4-to-Host dpram-address @   EP4-to-Host max-packet-size @     move
-      EP4-to-Host EP4-to-Host max-packet-size @ usb-send-data-packet
+      lba-buf blks block-size msc-send
     else
       0 CBW-phase !
       SCSI-response
@@ -795,20 +798,15 @@ begin-module usb-class-msc
   \ Endpoint buffer completion, on the EP4 task
   \ ------------------------------------------------------------------
 
-  \ A READ's data phase reaches here once per block, the interrupt
-  \ handler having sent the block's packets and accounted for them
-  \ (ep4-continue-block); every other completion on the IN endpoint is
-  \ accounted for here.
+  \ A transfer to the host has gone: a response, a status wrapper, or
+  \ one block of a READ, whose completion fetches and sends the next.
+  \ The interrupt handler has seen its packets through
+  \ (ep4-notify-to-host).
   : ep4-handler-to-host ( -- )
-    block-sent? @ if
-      false block-sent? !
-      EP4-to-Host callback-handler @ execute
-    else
-      EP4-to-Host usb-update-transfer-bytes
-      EP4-to-Host usb-toggle-data-pid
-      false EP4-to-Host endpoint-busy? !
-      CBW-phase @ 0= if SCSI-response then
-    then
+    CBW-phase @ case
+      0 of SCSI-response endof
+      1 of EP4-to-Host callback-handler @ execute endof
+    endcase
   ;
 
   : ep4-handler-to-pico ( -- )
@@ -959,39 +957,16 @@ begin-module usb-class-msc
     EP4-task @ run
   ;
 
-  \ Interrupt side of a READ's data phase.  Account for the packet just
-  \ sent and, while the block in lba-buf has more, send its next packet
-  \ from here, without a task switch per packet.  The class task set the
-  \ endpoint's transfer state up in read-next-lba and touches none of it
-  \ until this has reported the block sent, so the two never overlap.
-  : ep4-continue-block ( -- more? )
-    EP4-to-Host usb-update-transfer-bytes
-    EP4-to-Host usb-toggle-data-pid
-    EP4-to-Host usb-update-endpoint-byte-counts
-    EP4-to-Host usb-get-next-packet-size-to-host { bytes }
-    bytes 0> if
-      EP4-to-Host usb-get-continue-source-address
-      EP4-to-Host dpram-address @ bytes move
-      EP4-to-Host bytes usb-send-data-packet
-      true
-    else
-      false EP4-to-Host endpoint-busy? !
-      false
-    then
-  ;
-
-  \ Interrupt-side handler for a to-host completion.  Within a READ's
-  \ data phase (CBW-phase 1, entered and left by the class task only
-  \ while the endpoint is idle) the rest of the block is sent from here,
-  \ and the class task is woken once per block to read the next; any
-  \ other completion is handed to the class task as it is.
+  \ Interrupt-side handler for the endpoint to the host.  Packets of the
+  \ transfer in progress are replaced from here as they go, so that one
+  \ is always ready while another is on the wire, and the class task is
+  \ woken once, when the whole transfer has gone.
   : ep4-notify-to-host ( -- )
-    CBW-phase @ 1 = if
-      ep4-continue-block if exit then
-      true block-sent? !
+    EP4-to-Host usb-continue-double-buffered-send if
+      false EP4-to-Host endpoint-busy? !
+      1 EP4-to-Host-event !
+      0 EP4-task @ notify
     then
-    1 EP4-to-Host-event !
-    0 EP4-task @ notify
   ;
 
   \ Interrupt-side handler: hand the to-Pico completion to the EP4 task
@@ -1059,7 +1034,6 @@ begin-module usb-class-msc
     false CBW-stalled? !
     0 LBA-CURRENT !
     0 LBA-COUNT !
-    false block-sent? !
     false EP4-to-Host endpoint-busy? !
     false EP4-to-Pico endpoint-busy? !
   ;
@@ -1069,8 +1043,20 @@ begin-module usb-class-msc
   \ transport to its ready state and waits for the next wrapper.  No
   \ SET_CONFIGURATION follows a reset, so the receive endpoint has to be
   \ armed here rather than left to configure-msc.
+  \
+  \ A halt on the endpoint to the host sits in the low half of its buffer
+  \ control, which the next transfer rewrites only if its first packet
+  \ goes in buffer 0, so it is cleared here.  What is not put right is
+  \ the data toggle: the host returns to DATA0 when it clears a halt,
+  \ and whether the next packet from here is DATA0 depends on where the
+  \ last transfer left off.  A mismatch costs the host a further reset,
+  \ of the port, which starts both ends afresh.  The single buffered
+  \ endpoint this replaces carried its toggle across in the same way.
   : msc-bulk-reset ( -- )
     usb-ack-control-out-request
+    CBW-stalled? @ if
+      USB_BUF_CTRL_STALL EP4-to-Host buffer-control @ bic!
+    then
     reset-msc-transport
     EP4-to-Pico msc-data-packet-size usb-receive-data-packet
   ;
