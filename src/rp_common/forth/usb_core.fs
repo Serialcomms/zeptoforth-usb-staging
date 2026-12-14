@@ -668,8 +668,8 @@ begin-module usb-core
   \ length packet after a full block would be taken for the status that
   \ follows.  A transfer of nothing is still one zero length packet.
   : usb-send-packet-count-exact { bytes endpoint -- packets }
-    endpoint max-packet-size @ { max }
-    bytes max + 1- max / 1 max
+    endpoint max-packet-size @ { size }
+    bytes size + 1- size / 1 max
   ;
 
   \ What packet n of the current transfer carries.  Nothing, for the last
