@@ -1,0 +1,44 @@
+# VERSION  V01  2026-12-15
+#
+# Copy to .github/workflows/stackcheck.yml.  See tools/stackcheck/README.md.
+#
+# Runs the stack checker when Forth source, the word documentation or the
+# checker changes.  Fails if a definition is reported that is not in
+# tools/stackcheck/baseline.txt.
+
+name: stackcheck
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '**.fs'
+      - 'docs/words/**'
+      - 'tools/stackcheck/**'
+      - '.github/workflows/stackcheck.yml'
+  pull_request:
+    paths:
+      - '**.fs'
+      - 'docs/words/**'
+      - 'tools/stackcheck/**'
+      - '.github/workflows/stackcheck.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stackcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Self-test of the checker
+        run: sh tools/stackcheck/selftest/run.sh
+
+      - name: Check stack balance
+        run: >
+          python3 tools/stackcheck/stackcheck.py
+          --baseline tools/stackcheck/baseline.txt
+          --format github
