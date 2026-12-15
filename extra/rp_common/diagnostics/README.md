@@ -18,6 +18,7 @@ loaded first.
 | `frame-depth` | `extra/rp_common/net/frame_process.fs` | the frame-process task's data stack depth at the top of its loop, and the greatest seen | `frame-process-diag::frame-leak-diag` |
 | `frame-leak` | `extra/rp_common/net/frame_process.fs` | cells left on that stack by frame handling and by refresh, and the latest frame that left any | `frame-process-diag::frame-leak-diag` |
 | `msc-faults` | `src/rp_common/forth/usb_class_msc.fs` | commands that failed on an exception from the block device, and the latest exception | `usb-class-msc::msc-faults @ .` |
+| `msc-read-timing` | `src/rp_common/forth/usb_class_msc.fs` | per block of a READ: time fetching it, sending it, and waiting for the class task to be woken | `usb-class-msc::msc-read-timing.` |
 | `msc-syncs`, `msc-stops` | `src/rp_common/forth/usb_class_msc.fs` | SYNCHRONIZE CACHE and START STOP UNIT commands received | `usb-class-msc::msc-syncs @ .` |
 | `ncm-stage` | `src/rp_common/forth/usb_class_ncm.fs` | time spent in each stage of the NCM path | `usb-class-ncm::ncm-stage-report.`, see `docs/words/usb_ncm.md` |
 

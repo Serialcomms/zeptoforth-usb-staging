@@ -128,6 +128,30 @@ begin-module usb-class-msc
   variable msc-faults
   variable msc-last-fault
 
+  \ DIAG msc-read-timing:
+  \ Where the time of a READ goes, a block at a time, in microseconds
+  \ summed over read-blocks blocks: fetching the block from the block
+  \ device, sending it (from the transfer starting to its last packet
+  \ completing), and the class task being woken for the next (from that
+  \ completion to the task acting on it, with the longest single wait).
+  \ Displayed and zeroed by msc-read-timing.
+  variable read-blocks
+  variable read-fetch-us
+  variable read-send-us
+  variable read-wake-us
+  variable read-wake-max-us
+  \ Stamps: a block's transfer started, and completed
+  variable read-start-stamp
+  variable read-done-stamp
+
+  : reset-read-timing ( -- )
+    0 read-blocks !
+    0 read-fetch-us !
+    0 read-send-us !
+    0 read-wake-us !
+    0 read-wake-max-us !
+  ;
+
   \ SYNCHRONIZE CACHE commands received, for inspection from the console:
   \ whether a host's eject flushed the block cache to flash, or only the
   \ settle timer stood between a reboot and losing the write-back, is a
@@ -525,7 +549,12 @@ begin-module usb-class-msc
 
   : read-next-lba
     LBA-COUNT @ 0> if
+      timer::us-counter-lsb                         \ DIAG msc-read-timing
       lba-buf   blks block-size    LBA-CURRENT @   blks block@   \ read block to lba-buf
+      timer::us-counter-lsb                         \ DIAG msc-read-timing
+      dup read-start-stamp !
+      swap - read-fetch-us +!
+      1 read-blocks +!
       1 LBA-CURRENT +!
       -1 LBA-COUNT +!
       lba-buf blks block-size msc-send
@@ -805,7 +834,13 @@ begin-module usb-class-msc
   : ep4-handler-to-host ( -- )
     CBW-phase @ case
       0 of SCSI-response endof
-      1 of EP4-to-Host callback-handler @ execute endof
+      1 of
+        \ DIAG msc-read-timing
+        timer::us-counter-lsb read-done-stamp @ -
+        dup read-wake-us +!
+        read-wake-max-us @ max read-wake-max-us !
+        EP4-to-Host callback-handler @ execute
+      endof
     endcase
   ;
 
@@ -963,6 +998,11 @@ begin-module usb-class-msc
   \ woken once, when the whole transfer has gone.
   : ep4-notify-to-host ( -- )
     EP4-to-Host usb-continue-double-buffered-send if
+      CBW-phase @ 1 = if
+        \ DIAG msc-read-timing
+        timer::us-counter-lsb dup read-done-stamp !
+        read-start-stamp @ - read-send-us +!
+      then
       false EP4-to-Host endpoint-busy? !
       1 EP4-to-Host-event !
       0 EP4-task @ notify
@@ -1084,6 +1124,20 @@ begin-module usb-class-msc
     blks if true medium-changed? ! then
   ;
 
+  \ Display DIAG msc-read-timing as averages per block, and zero it, so
+  \ that each use reports the reads since the one before
+  : msc-read-timing. ( -- )
+    read-blocks @ { blocks }
+    cr ." blocks read: " blocks .
+    blocks 0> if
+      cr ." us per block, fetch: " read-fetch-us @ blocks / .
+      cr ." us per block, send:  " read-send-us @ blocks / .
+      cr ." us per block, wake:  " read-wake-us @ blocks / .
+      cr ." longest wake, us:    " read-wake-max-us @ .
+    then
+    reset-read-timing
+  ;
+
   \ How long msc-eject waits for the class task, in ticks
   50000 constant msc-eject-timeout
 
@@ -1131,6 +1185,7 @@ begin-module usb-class-msc
     0 msc-last-fault !
     0 msc-syncs !
     0 msc-stops !
+    reset-read-timing
     false msc-write-protected? !
     false host-ejected? !
     false eject-request? !
