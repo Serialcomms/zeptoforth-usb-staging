@@ -28,7 +28,8 @@
 \ SCSI work runs on its own task rather than in the USB interrupt handler,
 \ because reading and writing blocks can block.
 \ The interrupt handler does see each transfer to the host through, a
-\ packet at a time, once the task has started it.
+\ packet at a time, once the task has started it, and within a READ it
+\ starts the next block's transfer itself when the task has one fetched.
 \
 \ A host's eject withdraws the medium; msc-eject does the same from this
 \ side, and msc-insert puts it back and tells the host it changed.
@@ -151,7 +152,8 @@ begin-module usb-class-msc
   variable read-send-us
   variable read-wake-us
   variable read-wake-max-us
-  \ Stamps: a block's transfer started, and completed
+  \ Stamps: a block's fetch started, its transfer started, and completed
+  variable read-fetch-stamp
   variable read-start-stamp
   variable read-done-stamp
 
@@ -424,6 +426,39 @@ begin-module usb-class-msc
   CSW-size buffer: CSW
   512 buffer: lba-buf
 
+  \ Read-ahead.  A READ keeps one block on the wire and meanwhile fetches
+  \ the next into the other of two buffers, so that a block's fetch and
+  \ its predecessor's send overlap: measured one after the other they
+  \ took 384 us and 583 us a block.
+  \
+  \ The class task fetches; whichever of the task and the interrupt
+  \ handler finds the wire idle and a fetched block waiting starts its
+  \ send.  The task decides with interrupts masked, the handler runs on
+  \ the same core, so exactly one of them does.  The handler takes the
+  \ waiting block only when read-ahead-ready? is set, which the task sets
+  \ only after its fetch is complete, so the task never writes to a
+  \ buffer the handler may send.
+  512 buffer: lba-buf-b
+
+  \ The buffer on the wire or last sent, and the one fetched into
+  variable read-send-buf
+  variable read-ahead-buf
+
+  \ Set by the task: the fetched block has not been sent yet
+  variable read-ahead-ready?
+
+  \ A block's transfer is in progress
+  variable read-sending?
+
+  \ Blocks of this READ not yet completely sent
+  variable read-unsent
+
+  \ Bytes in a block of the medium being read
+  variable read-bytes
+
+  \ The exception a fetch raised, held until the wire is idle
+  variable read-fault
+
   \ ------------------------------------------------------------------
   \ Initialisation
   \ ------------------------------------------------------------------
@@ -560,22 +595,68 @@ begin-module usb-class-msc
     then
   ;
 
-  : read-next-lba
-    LBA-COUNT @ 0> if
-      timer::us-counter-lsb                         \ DIAG msc-read-timing
-      lba-buf   blks block-size    LBA-CURRENT @   blks block@   \ read block to lba-buf
-      timer::us-counter-lsb                         \ DIAG msc-read-timing
-      dup read-start-stamp !
-      0 read-irq-log-count !
-      swap - read-fetch-us +!
-      1 read-blocks +!
-      1 LBA-CURRENT +!
-      -1 LBA-COUNT +!
-      lba-buf blks block-size msc-send
-    else
+  \ Send the fetched block and make the buffer just sent the one to fetch
+  \ into.  For the class task with interrupts masked, or the interrupt
+  \ handler; msc-send unmasks them as it returns, so it comes last.
+  : read-send-ahead ( -- )
+    read-ahead-buf @ read-send-buf @ read-ahead-buf ! dup read-send-buf !
+    false read-ahead-ready? !
+    true read-sending? !
+    timer::us-counter-lsb read-start-stamp !    \ DIAG msc-read-timing
+    0 read-irq-log-count !                      \ DIAG msc-read-timing
+    read-bytes @ msc-send
+  ;
+
+  \ End the READ's data phase once every block has gone: raise what a
+  \ fetch raised, now that the endpoint is idle for the answer, or send
+  \ the status.
+  : read-finish? ( -- )
+    CBW-phase @ 1 = read-unsent @ 0= and read-sending? @ not and if
       0 CBW-phase !
+      read-fault @ ?dup if 0 read-fault ! ?raise then
       SCSI-response
     then
+  ;
+
+  \ A fetch failed.  No further block is fetched or sent; the one on the
+  \ wire, if any, finishes first.
+  : read-fetch-failed ( exception -- )
+    read-fault !
+    0 LBA-COUNT !
+    disable-int
+    read-sending? @ if 1 else 0 then read-unsent !
+    enable-int
+  ;
+
+  \ Fetch blocks for as long as there is a buffer free to fetch into, and
+  \ start a block's send when the wire is idle.  Runs on the class task:
+  \ when a READ arrives, and whenever a block's send completes.
+  : read-pump ( -- )
+    begin
+      read-ahead-ready? @ not LBA-COUNT @ 0> and read-fault @ 0= and
+    while
+      timer::us-counter-lsb read-fetch-stamp !  \ DIAG msc-read-timing
+      read-ahead-buf @ read-bytes @ LBA-CURRENT @ blks ['] block@ try
+      ?dup if
+        >r 2drop 2drop r> read-fetch-failed
+      else
+        \ DIAG msc-read-timing
+        timer::us-counter-lsb read-fetch-stamp @ - read-fetch-us +!
+        1 read-blocks +!
+        1 LBA-CURRENT +!
+        -1 LBA-COUNT +!
+        disable-int
+        \ a reset since the fetch began has ended the READ
+        CBW-phase @ 1 <> if enable-int exit then
+        read-sending? @ if
+          true read-ahead-ready? !
+          enable-int
+        else
+          read-send-ahead
+        then
+      then
+    repeat
+    read-finish?
   ;
 
   : write-next-lba { init? -- }
@@ -705,11 +786,15 @@ begin-module usb-class-msc
           ( lba num -- )
           2dup lba-range-valid? if
             dup blks block-size * CBW-announced swap - 0 max csw-residue !
-            1 CBW-phase !
+            dup read-unsent !
             LBA-COUNT !
             LBA-CURRENT !
-            ['] read-next-lba EP4-to-Host callback-handler !
-            read-next-lba
+            blks block-size read-bytes !
+            false read-ahead-ready? !
+            false read-sending? !
+            0 read-fault !
+            1 CBW-phase !
+            read-pump
           else
             2drop
             SCSI-request-sense-data-lba-range SCSI-check-condition-response
@@ -853,7 +938,7 @@ begin-module usb-class-msc
         timer::us-counter-lsb read-done-stamp @ -
         dup read-wake-us +!
         read-wake-max-us @ max read-wake-max-us !
-        EP4-to-Host callback-handler @ execute
+        read-pump
       endof
     endcase
   ;
@@ -914,7 +999,9 @@ begin-module usb-class-msc
   \ command in hand is answered with CHECK CONDITION and medium-error
   \ sense, and the transport returns to waiting for a wrapper.  The IN
   \ endpoint is idle here: a handler runs on a completion, which cleared
-  \ it, and the exception struck before anything else was armed.  The
+  \ it, and the exception struck before anything else was armed; a READ,
+  \ which fetches with a block on the wire, holds its exception until
+  \ that block has gone (read-finish?).  The
   \ receive side is re-armed only when its own handler threw, because the
   \ exception skipped the re-arm at the bottom of that handler and the
   \ other handler leaves it armed.
@@ -1028,12 +1115,19 @@ begin-module usb-class-msc
     EP4-to-Host usb-continue-double-buffered-send
     reading? if log-read-irq then            \ DIAG msc-read-timing
     if
-      CBW-phase @ 1 = if
+      false EP4-to-Host endpoint-busy? !
+      reading? if
         \ DIAG msc-read-timing
         timer::us-counter-lsb dup read-done-stamp !
         read-start-stamp @ - read-send-us +!
+        \ a block has gone: send the next if it is waiting
+        -1 read-unsent +!
+        read-ahead-ready? @ if
+          read-send-ahead
+        else
+          false read-sending? !
+        then
       then
-      false EP4-to-Host endpoint-busy? !
       1 EP4-to-Host-event !
       0 EP4-task @ notify
     then
@@ -1104,6 +1198,12 @@ begin-module usb-class-msc
     false CBW-stalled? !
     0 LBA-CURRENT !
     0 LBA-COUNT !
+    lba-buf read-send-buf !
+    lba-buf-b read-ahead-buf !
+    false read-ahead-ready? !
+    false read-sending? !
+    0 read-unsent !
+    0 read-fault !
     false EP4-to-Host endpoint-busy? !
     false EP4-to-Pico endpoint-busy? !
   ;
