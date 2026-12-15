@@ -134,8 +134,13 @@ begin-module usb-class-msc
   \ device, sending it (from the transfer starting to its last packet
   \ completing), and the class task being woken for the next (from that
   \ completion to the task acting on it, with the longest single wait).
+  \ read-irqs counts the interrupt handler's calls while blocks were being
+  \ sent: eight a block means it ran once per packet, so the packets left
+  \ at the pace the host collected them; nearer four means it found two
+  \ packets gone each time, so it was the handler that ran late.
   \ Displayed and zeroed by msc-read-timing.
   variable read-blocks
+  variable read-irqs
   variable read-fetch-us
   variable read-send-us
   variable read-wake-us
@@ -146,6 +151,7 @@ begin-module usb-class-msc
 
   : reset-read-timing ( -- )
     0 read-blocks !
+    0 read-irqs !
     0 read-fetch-us !
     0 read-send-us !
     0 read-wake-us !
@@ -997,6 +1003,7 @@ begin-module usb-class-msc
   \ is always ready while another is on the wire, and the class task is
   \ woken once, when the whole transfer has gone.
   : ep4-notify-to-host ( -- )
+    CBW-phase @ 1 = if 1 read-irqs +! then   \ DIAG msc-read-timing
     EP4-to-Host usb-continue-double-buffered-send if
       CBW-phase @ 1 = if
         \ DIAG msc-read-timing
@@ -1134,6 +1141,7 @@ begin-module usb-class-msc
       cr ." us per block, send:  " read-send-us @ blocks / .
       cr ." us per block, wake:  " read-wake-us @ blocks / .
       cr ." longest wake, us:    " read-wake-max-us @ .
+      cr ." interrupts per 100 blocks: " read-irqs @ 100 * blocks / .
     then
     reset-read-timing
   ;
