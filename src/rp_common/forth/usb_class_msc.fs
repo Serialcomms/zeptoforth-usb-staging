@@ -138,7 +138,13 @@ begin-module usb-class-msc
   \ sent: eight a block means it ran once per packet, so the packets left
   \ at the pace the host collected them; nearer four means it found two
   \ packets gone each time, so it was the handler that ran late.
+  \ read-irq-log holds, for the latest block, when each of those calls
+  \ came (microseconds from the transfer starting) and how many packets
+  \ had gone by the end of it.
   \ Displayed and zeroed by msc-read-timing.
+  16 constant read-irq-log-size
+  read-irq-log-size 2 * cells buffer: read-irq-log
+  variable read-irq-log-count
   variable read-blocks
   variable read-irqs
   variable read-fetch-us
@@ -151,6 +157,7 @@ begin-module usb-class-msc
 
   : reset-read-timing ( -- )
     0 read-blocks !
+    0 read-irq-log-count !
     0 read-irqs !
     0 read-fetch-us !
     0 read-send-us !
@@ -559,6 +566,7 @@ begin-module usb-class-msc
       lba-buf   blks block-size    LBA-CURRENT @   blks block@   \ read block to lba-buf
       timer::us-counter-lsb                         \ DIAG msc-read-timing
       dup read-start-stamp !
+      0 read-irq-log-count !
       swap - read-fetch-us +!
       1 read-blocks +!
       1 LBA-CURRENT +!
@@ -1002,9 +1010,24 @@ begin-module usb-class-msc
   \ transfer in progress are replaced from here as they go, so that one
   \ is always ready while another is on the wire, and the class task is
   \ woken once, when the whole transfer has gone.
+  \ DIAG msc-read-timing: note one interrupt of a block's transfer
+  : log-read-irq ( -- )
+    read-irq-log-count @ { index }
+    index read-irq-log-size < if
+      timer::us-counter-lsb read-start-stamp @ -
+      read-irq-log index 2 * cells + !
+      EP4-to-Host packets-done @
+      read-irq-log index 2 * 1+ cells + !
+      index 1+ read-irq-log-count !
+    then
+  ;
+
   : ep4-notify-to-host ( -- )
-    CBW-phase @ 1 = if 1 read-irqs +! then   \ DIAG msc-read-timing
-    EP4-to-Host usb-continue-double-buffered-send if
+    CBW-phase @ 1 = { reading? }
+    reading? if 1 read-irqs +! then          \ DIAG msc-read-timing
+    EP4-to-Host usb-continue-double-buffered-send
+    reading? if log-read-irq then            \ DIAG msc-read-timing
+    if
       CBW-phase @ 1 = if
         \ DIAG msc-read-timing
         timer::us-counter-lsb dup read-done-stamp !
@@ -1142,6 +1165,13 @@ begin-module usb-class-msc
       cr ." us per block, wake:  " read-wake-us @ blocks / .
       cr ." longest wake, us:    " read-wake-max-us @ .
       cr ." interrupts per 100 blocks: " read-irqs @ 100 * blocks / .
+      cr ." latest block, us from start / packets gone:"
+      0 { index }
+      begin index read-irq-log-count @ < while
+        cr ."   " read-irq-log index 2 * cells + @ .
+        ." / " read-irq-log index 2 * 1+ cells + @ .
+        index 1+ to index
+      repeat
     then
     reset-read-timing
   ;
